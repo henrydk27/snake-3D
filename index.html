@@ -1,0 +1,258 @@
+<!DOCTYPE html>
+<html lang="pt-br">
+<head>
+<meta charset="UTF-8" />
+<title>Snake 3D — Neon</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #05040a; font-family: 'Segoe UI', system-ui, sans-serif; }
+  canvas { display: block; }
+
+  #hud {
+    position: fixed; top: 22px; left: 28px;
+    display: flex; flex-direction: column; gap: 4px;
+    color: #bfeeff; letter-spacing: 3px; font-size: 0.85em; user-select: none;
+  }
+  #hud .score { font-size: 2.6em; letter-spacing: 1px; line-height: 1; color: #eaffff; text-shadow: 0 0 12px #6ff5ff, 0 0 30px #2fd8ff; }
+  #hud .best { opacity: 0.55; font-size: 0.8em; }
+  #hud .best span { color: #ff5fc7; text-shadow: 0 0 8px #ff5fc7; }
+
+  #overlay {
+    position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
+    flex-direction: column; gap: 14px; text-align: center; color: #f0f0ff;
+    background: rgba(5, 4, 10, 0.55); backdrop-filter: blur(6px);
+    opacity: 0; pointer-events: none; transition: opacity 0.4s ease;
+  }
+  #overlay.show { opacity: 1; pointer-events: auto; }
+  #overlay h1 { margin: 0; font-size: 2.4em; color: #ff4d9e; text-shadow: 0 0 20px #ff4d9e; }
+  #overlay p { margin: 0; opacity: 0.85; }
+  #overlay button {
+    margin-top: 10px; padding: 10px 26px; font-size: 1em; border-radius: 12px; cursor: pointer;
+    border: 1px solid rgba(0,255,220,0.4); background: rgba(0,255,220,0.12); color: #d9fbff;
+    box-shadow: 0 0 16px rgba(0,255,220,0.25); transition: transform 0.15s ease;
+  }
+  #overlay button:hover { transform: scale(1.05); }
+
+  #hint {
+    position: fixed; bottom: 14px; left: 50%; transform: translateX(-50%);
+    color: rgba(220, 240, 255, 0.55); font-size: 0.85em; letter-spacing: 0.5px; user-select: none;
+  }
+</style>
+</head>
+<body>
+
+<div id="hud">
+  <div>PONTUAÇÃO</div>
+  <div class="score" id="score">0</div>
+  <div class="best">RECORDE <span id="best">0</span></div>
+</div>
+<div id="hint">Setas / WASD para mover</div>
+
+<div id="overlay">
+  <h1>GAME OVER</h1>
+  <p id="finalScore"></p>
+  <button id="restartBtn">Jogar novamente (Enter)</button>
+</div>
+
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+  }
+}
+</script>
+<script type="module">
+import * as THREE from 'three';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+
+// ---------- Config ----------
+const GRID = 20;
+const TICK_START = 130;
+const TICK_MIN = 70;
+
+// ---------- Cena ----------
+const scene = new THREE.Scene();
+
+const CENTER = new THREE.Vector3(GRID / 2 - 0.5, 0, GRID / 2 - 0.5);
+const camera = new THREE.PerspectiveCamera(40, innerWidth / innerHeight, 0.1, 100);
+camera.position.set(CENTER.x - 27, 23, CENTER.z - 27);
+camera.lookAt(CENTER);
+
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setSize(innerWidth, innerHeight);
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1;
+document.body.appendChild(renderer.domElement);
+
+const composer = new EffectComposer(renderer);
+composer.addPass(new RenderPass(scene, camera));
+const bloomPass = new UnrealBloomPass(new THREE.Vector2(innerWidth, innerHeight), 0.85, 0.4, 0.25);
+composer.addPass(bloomPass);
+composer.addPass(new OutputPass());
+
+// Contorno do grid (losango neon)
+const border = new THREE.LineLoop(
+  new THREE.BufferGeometry().setFromPoints([
+    new THREE.Vector3(-0.5, 0, -0.5),
+    new THREE.Vector3(GRID - 0.5, 0, -0.5),
+    new THREE.Vector3(GRID - 0.5, 0, GRID - 0.5),
+    new THREE.Vector3(-0.5, 0, GRID - 0.5),
+  ]),
+  new THREE.LineBasicMaterial({ color: 0x33fff0 })
+);
+scene.add(border);
+
+// ---------- Cobra (InstancedMesh) ----------
+const MAX_LEN = GRID * GRID;
+const snakeMesh = new THREE.InstancedMesh(
+  new THREE.BoxGeometry(0.8, 0.8, 0.8),
+  new THREE.MeshBasicMaterial({ color: 0xf2ffff }),
+  MAX_LEN
+);
+scene.add(snakeMesh);
+
+// Comida
+const food = new THREE.Mesh(
+  new THREE.SphereGeometry(0.38, 20, 20),
+  new THREE.MeshBasicMaterial({ color: 0xff2fb0 })
+);
+scene.add(food);
+
+// ---------- Estado do jogo ----------
+let snake, dir, nextDir, score, best, tickMs, acc, alive, prevSnake, foodPos;
+const dummy = new THREE.Object3D();
+
+function cellFree(pos, body) {
+  return !body.some(s => s.x === pos.x && s.z === pos.z);
+}
+
+function placeFood() {
+  let pos;
+  do {
+    pos = { x: Math.floor(Math.random() * GRID), z: Math.floor(Math.random() * GRID) };
+  } while (!cellFree(pos, snake));
+  foodPos = pos;
+  food.position.set(pos.x, 0, pos.z);
+}
+
+function resetGame() {
+  const c = Math.floor(GRID / 2);
+  snake = [{ x: c, z: c }, { x: c - 1, z: c }, { x: c - 2, z: c }];
+  prevSnake = snake.map(s => ({ ...s }));
+  dir = { x: 1, z: 0 };
+  nextDir = dir;
+  score = 0;
+  tickMs = TICK_START;
+  acc = 0;
+  alive = true;
+  best = Number(localStorage.getItem('snake3d_best') || 0);
+  document.getElementById('best').textContent = best;
+  document.getElementById('score').textContent = score;
+  document.getElementById('overlay').classList.remove('show');
+  placeFood();
+}
+
+function step() {
+  dir = nextDir;
+  prevSnake = snake.map(s => ({ ...s }));
+  const head = { x: snake[0].x + dir.x, z: snake[0].z + dir.z };
+
+  const hitsWall = head.x < 0 || head.x >= GRID || head.z < 0 || head.z >= GRID;
+  const hitsSelf = snake.some((s, i) => i < snake.length - 1 && s.x === head.x && s.z === head.z);
+  if (hitsWall || hitsSelf) {
+    alive = false;
+    best = Math.max(best, score);
+    localStorage.setItem('snake3d_best', best);
+    document.getElementById('best').textContent = best;
+    document.getElementById('finalScore').textContent = `Pontuação: ${score}`;
+    document.getElementById('overlay').classList.add('show');
+    return;
+  }
+
+  snake.unshift(head);
+  if (head.x === foodPos.x && head.z === foodPos.z) {
+    score++;
+    document.getElementById('score').textContent = score;
+    tickMs = Math.max(TICK_MIN, TICK_START - score * 2);
+    placeFood();
+    prevSnake.push({ ...prevSnake[prevSnake.length - 1] });
+  } else {
+    snake.pop();
+  }
+}
+
+// ---------- Input ----------
+// A câmera está fixa numa diagonal (visão de losango), então os eixos do
+// tabuleiro aparecem em 45° na tela. As setas são mapeadas para o eixo que
+// visualmente aponta para cada lado (Up = topo do losango, e assim por diante).
+const KEYMAP = {
+  ArrowUp: { x: 0, z: 1 }, w: { x: 0, z: 1 }, W: { x: 0, z: 1 },
+  ArrowRight: { x: -1, z: 0 }, d: { x: -1, z: 0 }, D: { x: -1, z: 0 },
+  ArrowDown: { x: 0, z: -1 }, s: { x: 0, z: -1 }, S: { x: 0, z: -1 },
+  ArrowLeft: { x: 1, z: 0 }, a: { x: 1, z: 0 }, A: { x: 1, z: 0 },
+};
+window.addEventListener('keydown', e => {
+  if (!alive && e.key === 'Enter') { resetGame(); return; }
+  const d = KEYMAP[e.key];
+  if (d && !(d.x === -dir.x && d.z === -dir.z)) nextDir = d;
+});
+document.getElementById('restartBtn').addEventListener('click', resetGame);
+
+let lastW = 0, lastH = 0;
+function syncSize() {
+  const w = innerWidth, h = innerHeight;
+  if (w === lastW && h === lastH) return;
+  lastW = w; lastH = h;
+  camera.aspect = w / h;
+  camera.updateProjectionMatrix();
+  renderer.setSize(w, h);
+  composer.setSize(w, h);
+}
+window.addEventListener('resize', syncSize);
+
+// ---------- Loop ----------
+const clock = new THREE.Clock();
+resetGame();
+
+function animate() {
+  requestAnimationFrame(animate);
+  syncSize();
+  const dt = clock.getDelta() * 1000;
+
+  if (alive) {
+    acc += dt;
+    while (acc >= tickMs) {
+      acc -= tickMs;
+      step();
+    }
+  }
+
+  const t = alive ? Math.min(1, acc / tickMs) : 1;
+  for (let i = 0; i < snake.length; i++) {
+    const cur = snake[i];
+    const prev = prevSnake[i] || cur;
+    dummy.position.set(
+      THREE.MathUtils.lerp(prev.x, cur.x, t),
+      0,
+      THREE.MathUtils.lerp(prev.z, cur.z, t)
+    );
+    const scale = i === 0 ? 1 : 0.88;
+    dummy.scale.set(scale, scale, scale);
+    dummy.updateMatrix();
+    snakeMesh.setMatrixAt(i, dummy.matrix);
+  }
+  snakeMesh.count = snake.length;
+  snakeMesh.instanceMatrix.needsUpdate = true;
+
+  food.position.y = 0.15 + Math.sin(performance.now() * 0.004) * 0.1;
+
+  composer.render();
+}
+animate();
+</script>
+</body>
+</html>
